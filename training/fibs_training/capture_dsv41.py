@@ -127,8 +127,8 @@ def hc_pre(x: torch.Tensor, mix: torch.Tensor) -> torch.Tensor:
 
 
 def hc_post(y: torch.Tensor, res: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
-    """Expand the sublayer output and mix the residual copies."""
-    return (post.unsqueeze(-1) * y.float().unsqueeze(-2) + torch.einsum("bsij,bsjd->bsid", comb, res.float())).to(BF16)
+    """Expand the sublayer output and mix the residual copies: out[j] = sum_i comb[i, j] * res[i]."""
+    return (post.unsqueeze(-1) * y.float().unsqueeze(-2) + torch.einsum("bsij,bsid->bsjd", comb, res.float())).to(BF16)
 
 
 class Layer:
@@ -364,7 +364,8 @@ def main() -> None:
     p.add_argument("--meta", required=True)
     p.add_argument("--work", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--batch-tokens", type=int, default=32768)
+    # Pinned blocks are rounded up to a power of two: 13107 tokens * 4 copies * 5120 * 2 bytes just fits 512 MiB.
+    p.add_argument("--batch-tokens", type=int, default=13107)
     p.add_argument("--pass-tokens", type=int, default=1_400_000)
     p.add_argument("--engram-only", action="store_true", help="extract the n-gram rows for --rows and stop")
     p.add_argument("--check-rows", type=int, default=0, help="only run N val rows through all 40 layers; report NLL")
@@ -452,20 +453,21 @@ def main() -> None:
                 dt = (t2 - t1, time.time() - t2)
                 print(f"pass {ps + 1}/{n_pass} layer {i}: load {dt[0]:.0f}s run {dt[1]:.0f}s", flush=True)
         if a.check_rows:
-            report_nll(fetch(43), h, pre, ids, rows, batches, meta)
+            report_nll(fetch(43), h, pre, ids, rows, batches, meta, work / f"check-{Path(a.rows).stem}.pt")
         print(f"pass {ps + 1}/{n_pass} done in {time.time() - t0:.0f}s", flush=True)
     for s in stores.values():
         s.mm.flush()
 
 
-def report_nll(path: str, h, pre, ids, rows, batches, meta: Path) -> None:
+def report_nll(path: str, h, pre, ids, rows, batches, meta: Path, out: Path) -> None:
     """Next-token NLL on real transcripts: the end-to-end check that the forward pass is right."""
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(str(meta / "tokenizer.json"))
     with safe_open(path, "pt", device="cuda") as f:
         head, norm = f.get_tensor("head.weight"), f.get_tensor("norm.weight")
-    nll, top1, n_all = 0.0, 0, 0
+    nll, top1, n_all, chars = 0.0, 0, 0, 0
+    per_token = {}
     shown = 0
     for b in h:
         x = rms(hc_pre(h[b].cuda(), pre[b].cuda()), norm)
@@ -473,15 +475,20 @@ def report_nll(path: str, h, pre, ids, rows, batches, meta: Path) -> None:
             n = len(rows[r]["ids"])
             logits = F.linear(x[k, : n - 1].float(), head.float())
             tgt = ids[b][k, 1:n].cuda()
-            nll += float(F.cross_entropy(logits, tgt, reduction="sum"))
+            loss = F.cross_entropy(logits, tgt, reduction="none")
+            per_token[rows[r]["uid"]] = loss.cpu()
+            nll += float(loss.sum())
             pred = logits.argmax(-1)
             top1 += int((pred == tgt).sum())
             n_all += n - 1
+            chars += len(tok.decode(rows[r]["ids"][1:], skip_special_tokens=True))
             if shown < 3:
                 shown += 1
                 print("TARGET", repr(tok.decode(tgt[-40:].tolist(), skip_special_tokens=False)))
                 print("TOP-1 ", repr(tok.decode(pred[-40:].tolist(), skip_special_tokens=False)))
-    print(f"NLL {nll / n_all:.3f} nats/token, top-1 accuracy {top1 / n_all:.3f} over {n_all} tokens", flush=True)
+    torch.save(per_token, out)
+    rate = f"{nll / n_all:.3f} nats/token, {nll / chars:.4f} nats/char"
+    print(f"NLL {rate}, top-1 accuracy {top1 / n_all:.3f} over {n_all} tokens", flush=True)
 
 
 if __name__ == "__main__":

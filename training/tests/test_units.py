@@ -62,3 +62,43 @@ def test_select_is_balanced_and_disjoint():
 
 def test_auroc_ties():
     assert auroc(torch.tensor([0.0, 1, 1, 2]), torch.tensor([0.0, 0, 1, 1])) == 0.875
+
+
+def test_hc_matches_reference_expressions():
+    """The expressions on the right are copied from DeepSeek's inference/model.py."""
+    b, n, hc, d = 2, 3, 4, 8
+    y, res = torch.randn(b, n, d), torch.randn(b, n, hc, d)
+    post, comb, mix = torch.rand(b, n, hc), torch.rand(b, n, hc, hc), torch.rand(b, n, hc)
+    ref = post.unsqueeze(-1) * y.unsqueeze(-2) + torch.sum(comb.unsqueeze(-1) * res.unsqueeze(-2), dim=2)
+    assert torch.allclose(c.hc_post(y, res, post, comb).float(), ref, atol=2e-2)
+    assert torch.allclose(c.hc_pre(res, mix), torch.sum(mix.unsqueeze(-1) * res, dim=2), atol=1e-6)
+
+
+def test_split_batch_gives_full_batch_gradients():
+    """Accumulating over length-sorted chunks must equal one padded batch, and every row must appear once."""
+    from fibs_training.train import logits_of, split
+    from probe_inference.archs.axial import AxialProbe
+
+    torch.manual_seed(0)
+    probe = AxialProbe(d_model=16, num_layers=2, d_proj=16, n_attn_heads=2, n_blocks=1, d_ff=32, pool_mode="cls")
+    probe.use_checkpoint = False
+    lens = [3, 9, 5, 7, 4]
+    xs, y = [torch.randn(n, 2, 16) for n in lens], torch.tensor([0.0, 1, 1, 0, 1])
+
+    def loss(rows):
+        n = max(lens[r] for r in rows)
+        x, m = torch.zeros(len(rows), 2, n, 16), torch.zeros(len(rows), n, dtype=torch.bool)
+        for i, r in enumerate(rows):
+            x[i, :, : lens[r]], m[i, : lens[r]] = xs[r].transpose(0, 1), True
+        return (
+            torch.nn.functional.binary_cross_entropy_with_logits(logits_of(probe, x, m), y[rows], reduction="sum") / 5
+        )
+
+    chunks = split(list(range(5)), lens, budget=14)
+    assert len(chunks) > 1 and sorted(sum(chunks, [])) == list(range(5))
+    params = [p for p in probe.parameters() if p.numel()]
+    whole = torch.autograd.grad(loss(list(range(5))), params, allow_unused=True)
+    parts = [torch.autograd.grad(loss(c), params, allow_unused=True) for c in chunks]
+    for i, g in enumerate(whole):
+        if g is not None:
+            assert torch.allclose(g, sum(p[i] for p in parts), atol=1e-5)

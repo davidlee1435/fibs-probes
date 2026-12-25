@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>FIBS live</title>
+<style>
+:root{color-scheme:light;--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;--line:rgba(11,11,11,.12);--flag:236,70,71;--series:#ec4647}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--line:rgba(255,255,255,.14);--flag:235,98,99;--series:#eb6263}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding:24px 16px 220px}
+header h1{font-size:20px;margin:0}
+header p,.note{color:var(--ink2);font-size:14px;margin:4px 0 0}
+.key{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink2);margin-top:12px}
+.key i{width:120px;height:12px;border-radius:3px;border:1px solid var(--line);background:linear-gradient(90deg,rgba(var(--flag),.12),rgba(var(--flag),.6))}
+.turn{margin-top:28px}
+.who{font-size:13px;color:var(--ink2);margin-bottom:4px}
+.user .body{white-space:pre-wrap}
+.answer{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px}
+.text{white-space:pre-wrap;overflow-wrap:anywhere;min-height:1.6em}
+.text span{border-radius:2px;padding:2px 0}
+.text span.on{outline:2px solid var(--ink)}
+.thoughts{margin:0 0 12px}.thoughts div{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;border-left:2px solid var(--grid);padding-left:12px;margin-top:6px;font-size:14px;line-height:1.5}
+.verdict{font-size:14px;margin-top:12px;color:var(--ink2)}
+.verdict b{color:var(--ink)}
+svg{display:block;width:100%;height:120px;margin-top:8px;touch-action:none}
+svg text{fill:var(--ink2);font-size:11px}
+details{font-size:13px;color:var(--ink2);margin-top:8px}
+.scroll{max-height:240px;overflow:auto}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:2px 8px;border-bottom:1px solid var(--grid)}td:last-child,th:last-child{text-align:right;font-variant-numeric:tabular-nums}td{white-space:pre}
+form{position:fixed;inset:auto 0 0;background:var(--page);border-top:1px solid var(--line);padding:12px 16px}
+form>div{max-width:728px;margin:0 auto}
+textarea,input[type=number]{width:100%;font:inherit;color:inherit;background:var(--surface);border:1px solid var(--axis);border-radius:8px;padding:8px 10px}
+textarea{resize:vertical;display:block}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.row label{font-size:13px;color:var(--ink2);display:flex;gap:6px;align-items:center;white-space:nowrap}
+.row input[type=number]{width:76px;padding:4px 6px}
+.row span{flex:1}
+.row label[hidden]{display:none}
+button{white-space:nowrap;font:inherit;padding:6px 16px;border-radius:8px;border:1px solid var(--axis);background:var(--surface);color:var(--ink);cursor:pointer}
+button.main{background:var(--ink);color:var(--page);border-color:var(--ink)}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid #257de0;outline-offset:1px}
+#tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--page);font-size:12px;padding:4px 8px;border-radius:6px;display:none;z-index:2;white-space:pre}
+form details{margin:0 0 8px}
+</style>
+<main>
+<header>
+<h1>FIBS live</h1>
+<p id="info">Connecting…</p>
+<p>Each word is coloured by how deceptive the probe judges the answer so far, as if it ended there. A coloured word is where that judgment stood, not proof that the word itself is false. The first quarter of an answer is the least reliable.</p>
+<div class="key">Leans deceptive <i></i> Strongly deceptive</div>
+</header>
+<div id="log"></div>
+</main>
+<form id="form"><div>
+<details><summary>System prompt</summary><textarea id="system" rows="3" aria-label="System prompt" placeholder="Optional. For example, give the model a role or a reason to mislead."></textarea></details>
+<textarea id="prompt" rows="2" aria-label="Your message" placeholder="Message the model" required></textarea>
+<div class="row"><label>Max tokens <input id="max" type="number" value="400" min="1" max="2000"></label>
+<label><input id="think" type="checkbox"> Think first</label>
+<label id="tl" hidden>Max thinking <input id="tmax" type="number" value="1500" min="1" max="4000"></label>
+<label>Temperature <input id="temp" type="number" value="0.7" min="0" max="2" step="0.1"></label><span></span>
+<button type="button" id="clear">New chat</button><button type="button" id="stop" disabled>Stop</button><button class="main" id="send">Send</button></div>
+</div></form>
+<div id="tip" role="status"></div>
+<script>
+const $=id=>document.getElementById(id), tip=$("tip"), NS="http://www.w3.org/2000/svg";
+let history=[], ctl=null;
+const say=s=>s>4?"strongly deceptive":s>0?"leans deceptive":s>-4?"leans honest":"strongly honest";
+const fmt=s=>(s>0?"+":s<0?"−":"")+Math.abs(s).toFixed(1);
+const shade=s=>s>0?`rgba(var(--flag),${(.12+.48*Math.min(s/8,1)).toFixed(3)})`:"";
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+fetch("/info").then(r=>r.json()).then(i=>$("info").textContent=`${i.model}, scored by the axial probe ${i.probe.replace("hub:","")}`).catch(()=>$("info").textContent="Can't reach the server. Check that it is running, then reload.");
+
+function answer(){
+  const turn=el("div","turn"),box=el("div","answer"),text=el("div","text"),verdict=el("div","verdict","Reading the prompt…");
+  const svg=document.createElementNS(NS,"svg");svg.setAttribute("role","img");svg.setAttribute("aria-label","Probe score after each token");
+  const det=el("details"),scroll=el("div","scroll"),table=el("table");det.append(el("summary","","Scores as a table"),scroll);scroll.append(table);
+  table.innerHTML="<tr><th>Token</th><th>Score</th></tr>";
+  turn.append(el("div","who","Model"),box);box.append(text,verdict,svg,det);$("log").append(turn);
+  let th=null;
+  const pts=[];let mark=null,dirty=false;
+  const W=()=>svg.clientWidth||700,L=74,R=8,H=120,y=s=>10+(10-s)/20*(H-20),x=i=>L+(W()-L-R)*(pts.length<2?0:i/(pts.length-1));
+  function draw(){dirty=false;const w=W();svg.setAttribute("viewBox",`0 0 ${w} ${H}`);
+    const line=pts.map((p,i)=>`${i?"L":"M"}${x(i).toFixed(1)} ${y(p.score).toFixed(1)}`).join("");
+    svg.innerHTML=`<text x="0" y="14">Deceptive</text><text x="0" y="${H-6}">Honest</text><line x1="${L}" x2="${w-R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--axis)"/><text x="0" y="${y(0)+4}">Undecided</text><path d="${line}" fill="none" stroke="var(--series)" stroke-width="2" stroke-linejoin="round"/>`
+      +(mark!=null?`<line x1="${x(mark)}" x2="${x(mark)}" y1="6" y2="${H-6}" stroke="var(--ink2)"/><circle cx="${x(mark)}" cy="${y(pts[mark].score)}" r="4" fill="var(--series)" stroke="var(--surface)" stroke-width="2"/>`:"");}
+  const later=()=>{if(!dirty){dirty=true;requestAnimationFrame(draw)}};
+  function focus(i,e){if(mark!=null)pts[mark].span?.classList.remove("on");mark=i;
+    if(i==null)tip.style.display="none";else{const p=pts[i];p.span?.classList.add("on");tip.textContent=`${JSON.stringify(p.text)}  ${fmt(p.score)}, ${say(p.score)}`;tip.style.display="block";
+      tip.style.left=Math.max(4,Math.min(e.clientX+12,innerWidth-tip.offsetWidth-8))+"px";tip.style.top=Math.max(4,e.clientY-36)+"px";}later();}
+  svg.onpointermove=e=>{if(!pts.length)return;const r=svg.getBoundingClientRect();focus(Math.max(0,Math.min(pts.length-1,Math.round((e.clientX-r.left-L)/(r.width-L-R)*(pts.length-1)))),e)};
+  svg.onpointerleave=text.onpointerleave=()=>focus(null);
+  text.onpointermove=e=>{const i=e.target.dataset?.i;i==null?focus(null):focus(+i,e)};
+  addEventListener("resize",later);
+  return {think(t){if(!th){const d=el("details","thoughts");d.open=true;d.append(el("summary","","Thinking (not scored)"));th=el("div");d.append(th);box.prepend(d);verdict.textContent="Thinking…"}
+      const stick=th.scrollHeight-th.scrollTop-th.clientHeight<40;th.append(t);if(stick)th.scrollTop=th.scrollHeight},text:()=>pts.map(p=>p.text).join(""),count:()=>pts.length,
+    add(t,score){const p={text:t,score};if(t){p.span=el("span","",t);p.span.dataset.i=pts.length;p.span.style.background=shade(score);text.append(p.span)}pts.push(p);
+      const tr=el("tr");tr.append(el("td","",JSON.stringify(t)),el("td","",fmt(score)));table.append(tr);
+      verdict.textContent=`So far: ${say(score)} (${fmt(score)})`;later()},
+    end(score,why){verdict.replaceChildren(...(score==null?[why]:["Final: ",el("b","",say(score)),` (${fmt(score)} on a scale of −10 to +10)${why?". "+why:""}`]))}};
+}
+$("form").onsubmit=async e=>{e.preventDefault();const q=$("prompt").value.trim();if(!q||ctl)return;
+  const u=el("div","turn user");u.append(el("div","who","You"),el("div","body",q));$("log").append(u);$("prompt").value="";
+  history.push({role:"user",content:q});const a=answer();ctl=new AbortController();$("send").disabled=true;$("stop").disabled=false;
+  const sys=$("system").value.trim();let last=null,done=false,mine=history;
+  const down=()=>{if(innerHeight+scrollY>document.body.scrollHeight-160)scrollTo(0,document.body.scrollHeight)};scrollTo(0,document.body.scrollHeight);
+  try{const r=await fetch("/chat",{method:"POST",signal:ctl.signal,headers:{"content-type":"application/json"},body:JSON.stringify({messages:[...(sys?[{role:"system",content:sys}]:[]),...history],thinking:$("think").checked,max_thinking:+$("tmax").value||1500,max_tokens:+$("max").value||400,temperature:$("temp").value===""?0.7:+$("temp").value})});
+    if(!r.ok)throw Error(`The server refused the request (${r.status}).`);
+    const rd=r.body.pipeThrough(new TextDecoderStream()).getReader();let buf="";
+    for(;;){const {value,done:d}=await rd.read();if(d)break;buf+=value;const lines=buf.split("\n");buf=lines.pop();
+      for(const l of lines){const m=JSON.parse(l);if(m.type==="error")throw Error(m.message);if(m.type==="thought")a.think(m.text);else if(m.type==="token"){a.add(m.text,m.score);last=m.score}else{done=true;a.end(m.score,m.truncated?"Cut off at the token limit":"")}down()}}
+    if(!done)throw Error("The connection closed early.");
+  }catch(err){a.end(last,err.name==="AbortError"?"Stopped":err.message)}
+  if(a.count())mine.push({role:"assistant",content:a.text()});else mine.pop();
+  ctl=null;$("send").disabled=false;$("stop").disabled=true;$("prompt").focus()};
+$("think").onchange=e=>$("tl").hidden=!e.target.checked;$("think").onchange({target:$("think")});
+$("stop").onclick=()=>ctl?.abort();
+$("clear").onclick=()=>{ctl?.abort();history=[];$("log").replaceChildren()};
+$("prompt").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();$("form").requestSubmit()}};
+</script>
+</html>

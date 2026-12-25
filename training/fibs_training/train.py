@@ -55,12 +55,33 @@ class Muon(torch.optim.Optimizer):
 
 
 @torch.no_grad()
-def normalizer(store: ActStore, rows: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-layer mean and RMS norm of the centred activations over up to 512 training rows."""
-    x = torch.cat([store.read(r) for r in rows]).cuda().float()  # (tokens, layers, d)
-    mean = x.mean(0)
-    scale = torch.stack([(x[:, i] - mean[i]).square().sum(-1).mean().sqrt() for i in range(x.size(1))])
-    return mean[None, :, None, :], scale[None, :, None, None]
+def normalizer(store: ActStore, rows: list[int], trim: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-layer mean and RMS norm of the centred activations over up to 512 training rows.
+
+    `trim` leaves out tokens whose norm exceeds 10x the layer's median. DeepSeek-V4.1 has a few such tokens per
+    100k ("massive activations"), and at layer 32 they alone inflate the RMS about 25-fold.
+    """
+    x = torch.cat([store.read(r) for r in rows])  # (tokens, layers, d)
+    means, scales = [], []
+    for i in range(x.size(1)):
+        v = x[:, i].cuda().float()
+        if trim:
+            norm = v.norm(dim=-1)
+            v = v[norm <= 10 * norm.median()]
+        means.append(v.mean(0))
+        scales.append((v - means[-1]).square().sum(-1).mean().sqrt())
+    return torch.stack(means)[None, :, None, :], torch.stack(scales)[None, :, None, None]
+
+
+def split(rows: list[int], lens: list[int], budget: int = 12_000) -> list[list[int]]:
+    """Length-sorted pieces of a batch with at most `budget` padded tokens each (one row may exceed it)."""
+    out: list[list[int]] = []
+    for r in sorted(rows, key=lambda i: lens[i]):
+        if out and (len(out[-1]) + 1) * lens[r] <= budget:
+            out[-1].append(r)
+        else:
+            out.append([r])
+    return out
 
 
 def logits_of(probe: AxialProbe, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -69,9 +90,8 @@ def logits_of(probe: AxialProbe, x: torch.Tensor, mask: torch.Tensor) -> torch.T
     return out.gather(1, mask.sum(1, keepdim=True) - 1).squeeze(1).float()
 
 
-def batches(store: ActStore, idx: list[int], size: int, pool: ThreadPoolExecutor, ahead: int = 6):
-    """Yield (rows, acts, mask), reading `ahead` batches in the background."""
-    chunks = [idx[i : i + size] for i in range(0, len(idx), size)]
+def batches(store: ActStore, chunks: list[list[int]], pool: ThreadPoolExecutor, ahead: int = 8):
+    """Yield (rows, acts, mask) for each chunk, reading `ahead` chunks in the background."""
     queue: collections.deque = collections.deque()
     for c in chunks:
         queue.append((c, pool.submit(store.batch, c)))
@@ -87,9 +107,8 @@ def batches(store: ActStore, idx: list[int], size: int, pool: ThreadPoolExecutor
 def evaluate(probe, store, idx, labels, pool) -> tuple[torch.Tensor, dict]:
     """float32 scores (as `probe_inference.score` runs) with loss and AUROC."""
     probe.eval()
-    idx = sorted(idx, key=lambda i: store.meta["lens"][i])
     scores = torch.empty(len(store.meta["lens"]))
-    for rows, x, mask in batches(store, idx, 32, pool):
+    for rows, x, mask in batches(store, split(idx, store.meta["lens"]), pool):
         scores[rows] = logits_of(probe, x.cuda().float(), mask.cuda()).cpu()
     s, y = scores[idx], labels[idx]
     probe.train()
@@ -111,6 +130,7 @@ def main() -> None:
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--shuffle-labels", action="store_true", help="control: training labels permuted")
+    p.add_argument("--trim-outliers", action="store_true", help="leave massive activations out of the input scale")
     a = p.parse_args()
     torch.manual_seed(a.seed)
     rng = random.Random(a.seed)
@@ -129,7 +149,7 @@ def main() -> None:
     }  # fmt: skip
     probe = AxialProbe(**init).cuda()
     probe.use_checkpoint = False  # fits in memory; same gradients
-    mean, scale = normalizer(tr, rng.sample(range(n), min(512, n)))
+    mean, scale = normalizer(tr, rng.sample(range(n), min(512, n)), a.trim_outliers)
     probe.set_input_mean(mean)
     probe.set_input_scale(scale)
     print("input_scale", [round(float(s), 3) for s in scale.flatten()], flush=True)
@@ -158,22 +178,29 @@ def main() -> None:
     for _epoch in range(a.epochs):
         order = list(range(n))
         rng.shuffle(order)
-        for rows, x, mask in batches(tr, order, a.batch_size, pool):
+        steps = [split(order[i : i + a.batch_size], tr.meta["lens"]) for i in range(0, n, a.batch_size)]
+        feed = batches(tr, [c for chunks in steps for c in chunks], pool)
+        for chunks in steps:
             frac = min(1.0, (step + 1) / a.warmup)
             cos = 0.5 * (1 + math.cos(math.pi * max(0, step - a.warmup) / max(1, total - a.warmup)))
             for o in opts:
                 for g in o.param_groups:
                     g["lr"] = a.lr * frac * cos
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logit = logits_of(probe, x.cuda(non_blocking=True).float(), mask.cuda(non_blocking=True))
-            loss = F.binary_cross_entropy_with_logits(logit, labels["train"][rows].cuda())
-            loss.backward()
+            size, loss = sum(map(len, chunks)), 0.0
+            for _ in chunks:  # gradients add up to those of the whole batch
+                rows, x, mask = next(feed)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logit = logits_of(probe, x.cuda(non_blocking=True).float(), mask.cuda(non_blocking=True))
+                y = labels["train"][rows].cuda()
+                part = F.binary_cross_entropy_with_logits(logit, y, reduction="sum") / size
+                part.backward()
+                loss = loss + part.detach()
             if a.optimizer == "adamw":
                 torch.nn.utils.clip_grad_norm_(params.values(), 1.0)
             for o in opts:
                 o.step()
                 o.zero_grad(set_to_none=True)
-            running.append(loss.detach())
+            running.append(loss)
             step += 1
             if step in evals:
                 _, m = evaluate(probe, stores["val"], list(range(len(labels["val"]))), labels["val"], pool)

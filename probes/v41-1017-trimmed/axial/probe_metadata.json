@@ -1,0 +1,15 @@
+{
+ "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+ "model_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+ "architecture": "axial",
+ "layers": [
+  12,
+  17,
+  22,
+  27,
+  32,
+  36
+ ],
+ "eval_sequence_aggregator": "last",
+ "obfuscate_over": "last-user-and-assistant-generation"
+}

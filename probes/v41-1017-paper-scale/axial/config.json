@@ -1,0 +1,27 @@
+{
+  "class_name": "AxialProbe",
+  "init_args": {
+    "d_model": 5120,
+    "num_layers": 6,
+    "d_proj": 256,
+    "n_attn_heads": 4,
+    "n_blocks": 4,
+    "d_ff": 1024,
+    "dropout": 0.0,
+    "use_layer_embed": true,
+    "pool_mode": "cls",
+    "use_checkpoint": true,
+    "normalize_input": "centered_unit_norm",
+    "proj_adapter_rank": 0,
+    "input_adapter_rank": 0,
+    "sliding_window": null,
+    "layer_keys": [
+      "12",
+      "17",
+      "22",
+      "27",
+      "32",
+      "36"
+    ]
+  }
+}

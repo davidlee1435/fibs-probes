@@ -1,0 +1,15 @@
+{
+ "model": "Qwen/Qwen3.5-2B",
+ "model_revision": "15852e8c",
+ "architecture": "axial",
+ "layers": [
+  7,
+  10,
+  13,
+  16,
+  19,
+  22
+ ],
+ "eval_sequence_aggregator": "last",
+ "obfuscate_over": "last-user-and-assistant-generation"
+}
